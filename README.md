@@ -103,7 +103,7 @@ WebSocket 연결 시 JWT를 검증해 서버 세션에 `userId`를 저장하고,
 
 ### 작성된 테스트와 아직 부족한 검증
 
-프로젝트에 회원가입·로그인, 친구 추가, Rate Limit, Redis Lua 메타데이터 갱신, 스케줄러 동기화 등 일부 테스트 코드가 있습니다. 테스트 **코드가 존재하는 것**과 모든 통합 시나리오가 **검증을 통과한 것**은 구분하고 있습니다.
+프로젝트에 회원가입·로그인, 친구 추가, Rate Limit, Redis Lua 메타데이터 갱신, 스케줄러 동기화, Message 저장 무결성 등 일부 테스트 코드가 있습니다. 테스트 **코드가 존재하는 것**과 모든 통합 시나리오가 **검증을 통과한 것**은 구분하고 있습니다. Message 저장 무결성 테스트는 전용 DB `chat_db_test`가 필요하며, 준비 방법은 아래 실행 방법을 참고합니다.
 
 추가로 필요한 테스트는 다음과 같습니다.
 
@@ -151,7 +151,7 @@ REST Read API 측정에서는 HTTP error 0%를 기록했습니다. 이 결과는
 cp .env.example .env
 ```
 
-`.env`에 `DB_USERNAME`, `DB_PASSWORD`, `DB_ROOT_PASSWORD`, `JWT_SECRET`, `INTERNAL_SECRET` 등을 설정합니다. **`.env`나 테스트용 JWT 파일은 저장소에 커밋하지 않습니다.**
+`.env`에 `DB_USERNAME`, `DB_PASSWORD`, `DB_ROOT_PASSWORD`, `JWT_SECRET`, `INTERNAL_SECRET` 등을 설정합니다. Message 저장 무결성 테스트를 실행하려면 `TEST_DB_USERNAME`, `TEST_DB_PASSWORD`도 필요합니다. **`.env`나 테스트용 JWT 파일은 저장소에 커밋하지 않습니다.**
 
 ### 로컬 실행
 
@@ -164,6 +164,46 @@ docker compose up -d
 ```
 
 Kafka UI: <http://localhost:8090>
+
+### JPA 무결성 테스트 전용 DB
+
+`MessageRepositoryIntegrityTest`는 실제 커밋과 PK 충돌을 검증하므로, 개발 DB `chat_db`가 아니라 `chat_db_test`에서만 실행합니다. 애플리케이션 기본 설정은 계속 `chat_db`와 `DB_USERNAME`을 사용합니다.
+
+이 테스트의 1차 방어는 **테스트 전용 계정**입니다. 해당 계정은 `chat_db_test`에만 권한이 있으므로, URL이 실수로 `chat_db`를 가리켜도 개발 DB에 접속하지 못합니다. 앱 계정 `DB_USERNAME`에는 `chat_db_test` 권한을 주지 않습니다. `@BeforeEach`의 DB 이름 검사는 컨텍스트 기동 이후에 동작하므로, 스키마 변경 방지의 근거로 보지 않습니다. 스키마는 미리 준비하고 `ddl-auto=validate`만 사용합니다.
+
+최초 1회, MySQL이 기동된 뒤 root 계정으로 테스트 DB와 전용 계정을 만듭니다.
+
+```bash
+set -a && source .env && set +a
+docker compose up -d mysql
+docker exec mysql mysql -uroot -p"$DB_ROOT_PASSWORD" -e "
+CREATE DATABASE IF NOT EXISTS chat_db_test CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE USER IF NOT EXISTS '$TEST_DB_USERNAME'@'%' IDENTIFIED BY '$TEST_DB_PASSWORD';
+ALTER USER '$TEST_DB_USERNAME'@'%' IDENTIFIED BY '$TEST_DB_PASSWORD';
+REVOKE ALL PRIVILEGES, GRANT OPTION FROM '$TEST_DB_USERNAME'@'%';
+GRANT ALL PRIVILEGES ON chat_db_test.* TO '$TEST_DB_USERNAME'@'%';
+FLUSH PRIVILEGES;
+"
+docker exec -i mysql mysql -u"$TEST_DB_USERNAME" -p"$TEST_DB_PASSWORD" chat_db_test < src/test/resources/chat_db_test_schema.sql
+```
+
+권한 확인:
+
+```bash
+docker exec mysql mysql -N -uroot -p"$DB_ROOT_PASSWORD" -e "SHOW GRANTS FOR '$TEST_DB_USERNAME'@'%';"
+docker exec mysql mysql -u"$TEST_DB_USERNAME" -p"$TEST_DB_PASSWORD" chat_db -e "SELECT 1;"
+```
+
+두 번째 명령은 개발 DB 접근이 거부되어야 합니다.
+
+테스트 실행:
+
+```bash
+set -a && source .env && set +a
+./mvnw -Dtest=MessageRepositoryIntegrityTest test
+```
+
+테스트는 자신이 저장한 메시지 ID만 정리합니다.
 
 ### 주요 API
 
